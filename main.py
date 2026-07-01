@@ -1,9 +1,10 @@
-"""DeHashed automation: login with cookie persistence and navigate to search."""
+"""DeHashed automation: login, search by domain, and download paginated CSV results."""
 
 from __future__ import annotations
 
 import getpass
 import json
+import re
 import sys
 import time
 from pathlib import Path
@@ -13,8 +14,10 @@ from playwright.sync_api import BrowserContext, Page, Playwright, sync_playwrigh
 LOGIN_URL = "https://app.dehashed.com/login?redirect=search"
 SEARCH_URL = "https://app.dehashed.com/search"
 DATA_DIR = Path(__file__).resolve().parent / "cookies"
+DOWNLOADS_DIR = Path(__file__).resolve().parent / "downloads"
 PROFILE_DIR = DATA_DIR / "chrome_profile"
 COOKIES_PATH = DATA_DIR / "dehashed.json"
+PAGE_NAV_DELAY_SECONDS = 30
 
 CLOUDFLARE_MARKERS = (
     "Performing security verification",
@@ -22,6 +25,15 @@ CLOUDFLARE_MARKERS = (
     "Just a moment",
     "Checking your browser",
 )
+
+
+def prompt_domain() -> str:
+    """Read the domain to search from the terminal."""
+    domain = input("Domain: ").strip()
+    if not domain:
+        print("Domain is required.", file=sys.stderr)
+        sys.exit(1)
+    return domain
 
 
 def prompt_credentials() -> tuple[str, str]:
@@ -131,6 +143,111 @@ def human_type(locator, text: str) -> None:
     locator.type(text, delay=60)
 
 
+def safe_filename(name: str) -> str:
+    """Convert a domain into a filesystem-safe folder name."""
+    return re.sub(r"[^\w.\-]", "_", name)
+
+
+def get_active_page_number(page: Page) -> int:
+    """Return the currently active paginator page number."""
+    active = page.locator("button.paginator-button.active")
+    if active.count() == 0:
+        return 1
+    text = active.first.inner_text().strip()
+    if text.isdigit():
+        return int(text)
+    return 1
+
+
+def go_to_next_page(page: Page, current_page: int) -> bool:
+    """Navigate to the next results page. Returns False when there is no next page."""
+    next_number = current_page + 1
+    numbered_next = page.locator("button.paginator-button", has_text=str(next_number))
+    if numbered_next.count() > 0:
+        numbered_next.first.click()
+    else:
+        paginator = page.locator(".col-auto").filter(
+            has=page.locator("button.paginator-button")
+        )
+        if paginator.count() == 0:
+            return False
+        paginator.locator("button.paginator-button").last.click()
+
+    try:
+        page.wait_for_function(
+            """(current) => {
+                const active = document.querySelector('button.paginator-button.active');
+                return active && active.textContent.trim() !== String(current);
+            }""",
+            arg=current_page,
+            timeout=30_000,
+        )
+    except Exception:
+        return False
+
+    page.wait_for_load_state("networkidle", timeout=60_000)
+    return True
+
+
+def download_csv(page: Page, download_dir: Path, page_number: int, domain: str) -> Path:
+    """Click Download CSV and save the file for the current page."""
+    download_button = page.locator("button.csv-button", has_text="Download CSV")
+    download_button.wait_for(state="visible", timeout=120_000)
+
+    with page.expect_download(timeout=120_000) as download_info:
+        download_button.click()
+
+    download = download_info.value
+    filename = f"{safe_filename(domain)}_page_{page_number:03d}.csv"
+    destination = download_dir / filename
+    download.save_as(destination)
+    print(f"Saved {destination}")
+    return destination
+
+
+def search_domain(page: Page, domain: str) -> None:
+    """Run a domain search and wait for results."""
+    search_input = page.locator('input.search-input[placeholder="Search"]')
+    search_input.wait_for(state="visible", timeout=60_000)
+    human_type(search_input, domain)
+
+    page.locator("button.search-button", has_text="Find").click()
+    page.wait_for_load_state("networkidle", timeout=120_000)
+    page.locator("button.csv-button", has_text="Download CSV").wait_for(
+        state="visible", timeout=120_000
+    )
+    print(f"Search results loaded for {domain}.")
+
+
+def download_all_pages(page: Page, domain: str) -> list[Path]:
+    """Download CSV from every paginated results page."""
+    download_dir = DOWNLOADS_DIR / safe_filename(domain)
+    download_dir.mkdir(parents=True, exist_ok=True)
+
+    saved_files: list[Path] = []
+    visited_pages: set[int] = set()
+
+    while True:
+        page_number = get_active_page_number(page)
+        if page_number in visited_pages:
+            print(f"Page {page_number} already downloaded. Stopping.")
+            break
+        visited_pages.add(page_number)
+
+        print(f"Downloading page {page_number}...")
+        saved_files.append(download_csv(page, download_dir, page_number, domain))
+
+        if not go_to_next_page(page, page_number):
+            print("No more pages.")
+            break
+
+        print(f"Waiting {PAGE_NAV_DELAY_SECONDS}s before next download...")
+        time.sleep(PAGE_NAV_DELAY_SECONDS)
+
+    print(f"Downloaded {len(saved_files)} file(s) to {download_dir}")
+    return saved_files
+
+
 def login(page: Page, email: str, password: str) -> None:
     """Fill the login form and submit."""
     page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=60_000)
@@ -227,6 +344,8 @@ def run(headless: bool = False) -> None:
             file=sys.stderr,
         )
 
+    domain = prompt_domain()
+
     with sync_playwright() as playwright:
         context = create_context(playwright, headless=headless)
         page = context.pages[0] if context.pages else context.new_page()
@@ -253,6 +372,8 @@ def run(headless: bool = False) -> None:
                 )
 
             print(f"Ready on search page: {page.url}")
+            search_domain(page, domain)
+            download_all_pages(page, domain)
             input("Press Enter to close the browser...")
 
         finally:
