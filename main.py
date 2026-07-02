@@ -7,6 +7,7 @@ import json
 import re
 import sys
 import time
+from datetime import date
 from pathlib import Path
 
 from playwright.sync_api import BrowserContext, Page, Playwright, sync_playwright
@@ -15,6 +16,7 @@ LOGIN_URL = "https://app.dehashed.com/login?redirect=search"
 SEARCH_URL = "https://app.dehashed.com/search"
 DATA_DIR = Path(__file__).resolve().parent / "cookies"
 DOWNLOADS_DIR = Path(__file__).resolve().parent / "downloads"
+DOMAINS_FILE = Path(__file__).resolve().parent / "domains.txt"
 PROFILE_DIR = DATA_DIR / "chrome_profile"
 COOKIES_PATH = DATA_DIR / "dehashed.json"
 PAGE_NAV_DELAY_SECONDS = 30
@@ -27,13 +29,23 @@ CLOUDFLARE_MARKERS = (
 )
 
 
-def prompt_domain() -> str:
-    """Read the domain to search from the terminal."""
-    domain = input("Domain: ").strip()
-    if not domain:
-        print("Domain is required.", file=sys.stderr)
+def load_domains() -> list[str]:
+    """Load domain names from domains.txt (one per line)."""
+    if not DOMAINS_FILE.exists():
+        print(f"domains.txt not found: {DOMAINS_FILE}", file=sys.stderr)
         sys.exit(1)
-    return domain
+
+    domains: list[str] = []
+    for line in DOMAINS_FILE.read_text(encoding="utf-8").splitlines():
+        domain = line.strip()
+        if domain and not domain.startswith("#"):
+            domains.append(domain)
+
+    if not domains:
+        print("domains.txt has no domains.", file=sys.stderr)
+        sys.exit(1)
+
+    return domains
 
 
 def prompt_credentials() -> tuple[str, str]:
@@ -177,7 +189,10 @@ def go_to_next_page(page: Page, current_page: int) -> bool:
         page.wait_for_function(
             """(current) => {
                 const active = document.querySelector('button.paginator-button.active');
-                return active && active.textContent.trim() !== String(current);
+                if (!active) return false;
+                const text = active.textContent.trim();
+                if (!/^\\d+$/.test(text)) return false;
+                return parseInt(text, 10) > current;
             }""",
             arg=current_page,
             timeout=30_000,
@@ -187,6 +202,22 @@ def go_to_next_page(page: Page, current_page: int) -> bool:
 
     page.wait_for_load_state("networkidle", timeout=60_000)
     return True
+
+
+def prepare_search_page(page: Page) -> None:
+    """Open a fresh search page before running a new domain query."""
+    page.goto(SEARCH_URL, wait_until="domcontentloaded", timeout=60_000)
+    wait_for_auth_settled(page)
+
+    if not is_logged_in(page):
+        raise RuntimeError(
+            f"Session expired. Could not reach search page. Current URL: {page.url}"
+        )
+
+    page.locator('input.search-input[placeholder="Search"]').wait_for(
+        state="visible", timeout=60_000
+    )
+    page.locator("button.search-button").first.wait_for(state="visible", timeout=60_000)
 
 
 def download_csv(page: Page, download_dir: Path, page_number: int, domain: str) -> Path:
@@ -207,11 +238,12 @@ def download_csv(page: Page, download_dir: Path, page_number: int, domain: str) 
 
 def search_domain(page: Page, domain: str) -> None:
     """Run a domain search and wait for results."""
+    prepare_search_page(page)
+
     search_input = page.locator('input.search-input[placeholder="Search"]')
-    search_input.wait_for(state="visible", timeout=60_000)
     human_type(search_input, domain)
 
-    page.locator("button.search-button", has_text="Find").click()
+    page.locator("button.search-button").first.click()
     page.wait_for_load_state("networkidle", timeout=120_000)
     page.locator("button.csv-button", has_text="Download CSV").wait_for(
         state="visible", timeout=120_000
@@ -219,21 +251,14 @@ def search_domain(page: Page, domain: str) -> None:
     print(f"Search results loaded for {domain}.")
 
 
-def download_all_pages(page: Page, domain: str) -> list[Path]:
+def download_all_pages(page: Page, domain: str, download_dir: Path) -> list[Path]:
     """Download CSV from every paginated results page."""
-    download_dir = DOWNLOADS_DIR / safe_filename(domain)
     download_dir.mkdir(parents=True, exist_ok=True)
 
     saved_files: list[Path] = []
-    visited_pages: set[int] = set()
+    page_number = get_active_page_number(page)
 
     while True:
-        page_number = get_active_page_number(page)
-        if page_number in visited_pages:
-            print(f"Page {page_number} already downloaded. Stopping.")
-            break
-        visited_pages.add(page_number)
-
         print(f"Downloading page {page_number}...")
         saved_files.append(download_csv(page, download_dir, page_number, domain))
 
@@ -243,6 +268,12 @@ def download_all_pages(page: Page, domain: str) -> list[Path]:
 
         print(f"Waiting {PAGE_NAV_DELAY_SECONDS}s before next download...")
         time.sleep(PAGE_NAV_DELAY_SECONDS)
+
+        next_page = get_active_page_number(page)
+        if next_page <= page_number:
+            print("No more pages.")
+            break
+        page_number = next_page
 
     print(f"Downloaded {len(saved_files)} file(s) to {download_dir}")
     return saved_files
@@ -344,7 +375,10 @@ def run(headless: bool = False) -> None:
             file=sys.stderr,
         )
 
-    domain = prompt_domain()
+    domains = load_domains()
+    download_dir = DOWNLOADS_DIR / date.today().isoformat()
+    print(f"Loaded {len(domains)} domain(s) from {DOMAINS_FILE.name}")
+    print(f"Downloads will be saved to {download_dir}")
 
     with sync_playwright() as playwright:
         context = create_context(playwright, headless=headless)
@@ -372,8 +406,12 @@ def run(headless: bool = False) -> None:
                 )
 
             print(f"Ready on search page: {page.url}")
-            search_domain(page, domain)
-            download_all_pages(page, domain)
+
+            for index, domain in enumerate(domains, start=1):
+                print(f"\n[{index}/{len(domains)}] Processing {domain}...")
+                search_domain(page, domain)
+                download_all_pages(page, domain, download_dir)
+
             input("Press Enter to close the browser...")
 
         finally:

@@ -16,22 +16,24 @@ playwright install chromium
 
 ## Usage
 
+Add domains to `domains.txt` (one per line), then run:
+
 ```bash
 python main.py
 ```
 
-1. Enter a **domain** (e.g. `example.com`)
-2. Log in when prompted (only needed the first time)
-3. Complete Cloudflare verification in the browser if shown
-4. The script searches, downloads CSVs from every page, and waits 30 seconds between pages
+1. Log in when prompted (only needed the first time)
+2. Complete Cloudflare verification in the browser if shown
+3. The script processes each domain, downloads CSVs from every page, and waits 30 seconds between pages
 
 ## Output
 
-CSV files are saved to:
+CSV files are saved to a date folder:
 
 ```
-downloads/<domain>/<domain>_page_001.csv
-downloads/<domain>/<domain>_page_002.csv
+downloads/2026-07-01/example.com_page_001.csv
+downloads/2026-07-01/example.com_page_002.csv
+downloads/2026-07-01/other.com_page_001.csv
 ...
 ```
 
